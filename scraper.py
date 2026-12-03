@@ -20,6 +20,8 @@ import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 
+from classifier import ClassificationResult, MedicareTextClassifier
+
 try:
     import openpyxl
 except ImportError:
@@ -195,6 +197,8 @@ CRAWL_KEYWORDS_PRIORITY = [
     (r"/(?:contact|contact-us|contactus|contact_us|reach-us|get-in-touch)", 10),
     # Secondary: About & Company profiles
     (r"/(?:about|about-us|aboutus|about_us|who-we-are|our-story)", 8),
+    # Medicare / Plans / Services pages (helps capture service/product text for classification)
+    (r"/(?:medicare|medicare-advantage|medicare-supplement|medigap|plans|services|products|insurance|coverage)", 7),
     # Tertiary: Team / Leadership
     (r"/(?:team|our-team|leadership|staff|agents|brokers)", 6),
     # Quaternary: Connect / Social / Community
@@ -723,7 +727,11 @@ DOM_EXTRACTOR_SCRIPT = """
         }))
         .filter(m => m.content.trim().length > 0);
 
-    // 4. Visible body text
+    // 4. Page title, headings, and visible body text
+    const pageTitle = (document.title || '').trim();
+    const headings = Array.from(document.querySelectorAll('h1, h2, h3'))
+        .map(h => (h.innerText || '').trim())
+        .filter(t => t.length > 0);
     const pageText = document.body ? (document.body.innerText || '') : '';
 
     return {
@@ -731,23 +739,47 @@ DOM_EXTRACTOR_SCRIPT = """
         mailtoHrefs: Array.from(new Set(mailtoHrefs)),
         jsonLds,
         metaTags,
+        pageTitle,
+        headings,
         pageText
     };
 }
 """
 
 
+def clean_page_text(raw_text: str) -> str:
+    """Normalize whitespace and blank lines in extracted page text."""
+    if not raw_text:
+        return ""
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw_text.splitlines()]
+    non_empty = [line for line in lines if line]
+    return "\n".join(non_empty)
+
+
+def extract_meta_description(meta_tags: List[Dict[str, str]]) -> str:
+    """Extract meta description and keywords content from meta tags."""
+    parts: List[str] = []
+    for meta in meta_tags or []:
+        prop = (meta.get("property") or meta.get("name") or "").strip().lower()
+        content = (meta.get("content") or "").strip()
+        if content and prop in ("description", "og:description", "twitter:description", "keywords"):
+            parts.append(content)
+    return " ".join(dict.fromkeys(parts))
+
+
 class SiteCrawler:
-    """Crawls a website and relevant subpages to discover all social links and emails."""
+    """Crawls a website and relevant subpages to discover all social links, emails, and page text."""
 
     def __init__(
         self,
         max_subpages_per_site: int = 3,
         timeout_seconds: int = 15,
+        classifier: Optional[MedicareTextClassifier] = None,
     ):
         self.max_subpages = max_subpages_per_site
         self.timeout_seconds = timeout_seconds
         self.timeout_ms = timeout_seconds * 1000
+        self.classifier = classifier or MedicareTextClassifier()
 
     def rank_internal_subpages(self, hrefs: List[str], base_url: str) -> List[str]:
         """Discover same-domain subpages and rank by likelihood of having socials and contact emails."""
@@ -805,8 +837,8 @@ class SiteCrawler:
         timeout_ms: Optional[int] = None,
         log_fn: Optional[Any] = None,
         log_prefix: str = "",
-    ) -> Tuple[Dict[str, List[str]], Set[str], List[str]]:
-        """Navigate to a page with anti-bot handling, scroll down, and extract socials and emails."""
+    ) -> Tuple[Dict[str, List[str]], Set[str], List[str], Dict[str, Any]]:
+        """Navigate to a page with anti-bot handling, scroll down, and extract socials, emails, and text."""
         t_ms = timeout_ms or self.timeout_ms
         try:
             if log_fn:
@@ -843,7 +875,10 @@ class SiteCrawler:
             mailto_hrefs = data.get("mailtoHrefs", [])
             json_lds = data.get("jsonLds", [])
             meta_tags = data.get("metaTags", [])
-            page_text = data.get("pageText", "")
+            page_title = (data.get("pageTitle") or title or "").strip()
+            headings = data.get("headings", [])
+            page_text = clean_page_text(data.get("pageText", ""))
+            meta_description = extract_meta_description(meta_tags)
 
             # Socials extraction
             href_socials = SocialExtractor.extract_from_hrefs(raw_hrefs)
@@ -868,7 +903,14 @@ class SiteCrawler:
                 mailto_emails, json_emails, meta_emails, text_emails, html_emails
             ))
 
-            return merged_socials, merged_emails, raw_hrefs
+            page_content = {
+                "url": url,
+                "title": page_title,
+                "meta_description": meta_description,
+                "headings": headings,
+                "text": page_text,
+            }
+            return merged_socials, merged_emails, raw_hrefs, page_content
 
         except Exception as e:
             err_line = str(e).split("\n")[0]
@@ -877,7 +919,7 @@ class SiteCrawler:
             if log_fn:
                 log_fn(f"{log_prefix} [yellow]  ⚠ Could not load {url}: {err_line}[/yellow]")
             logger.debug(f"Error crawling {url}: {e}")
-            return {}, set(), []
+            return {}, set(), [], {"url": url, "title": "", "meta_description": "", "headings": [], "text": ""}
 
     async def crawl_site(
         self,
@@ -915,6 +957,7 @@ class SiteCrawler:
         page = await context.new_page()
         all_socials_dict: Dict[str, List[str]] = {}
         all_emails_set: Set[str] = set()
+        pages_content: List[Dict[str, Any]] = []
         crawled_pages = [target.normalized_url]
 
         try:
@@ -922,18 +965,21 @@ class SiteCrawler:
             if log_fn:
                 log_fn(f"{log_prefix} [cyan]🌐 Navigating to entry page:[/] [bold]{target.normalized_url}[/]")
 
-            socials, emails, hrefs = await self.crawl_single_page(
+            socials, emails, hrefs, entry_content = await self.crawl_single_page(
                 page, target.normalized_url, timeout_ms=self.timeout_ms, log_fn=log_fn, log_prefix=log_prefix
             )
             all_socials_dict = SocialExtractor.merge_social_dicts(all_socials_dict, socials)
             all_emails_set.update(emails)
+            if entry_content.get("text") or entry_content.get("title"):
+                pages_content.append(entry_content)
 
             if log_fn:
                 entry_socials = [k.capitalize() for k in socials if socials[k]]
                 log_fn(
                     f"{log_prefix} [dim]✓ Entry page parsed:[/] "
                     f"[green]{len(entry_socials)} socials ({', '.join(entry_socials) or 'none'})[/], "
-                    f"[yellow]{len(emails)} emails[/]"
+                    f"[yellow]{len(emails)} emails[/], "
+                    f"[cyan]{len(entry_content.get('text', ''))} chars text[/]"
                 )
 
             # 2. Discover and rank candidate internal subpages (contact, about, team, root)
@@ -942,20 +988,36 @@ class SiteCrawler:
                 paths = [urlparse(u).path or '/' for u in candidate_subpages]
                 log_fn(f"{log_prefix} [dim]🔗 Discovered {len(candidate_subpages)} internal subpages to check: {paths}[/dim]")
 
-            # 3. Follow subpages if more socials/emails might exist
+            # 3. Follow subpages if more socials/emails/text might exist
             for idx, sub_url in enumerate(candidate_subpages, start=1):
                 if sub_url not in crawled_pages:
                     crawled_pages.append(sub_url)
                     sub_path = urlparse(sub_url).path or sub_url
                     if log_fn:
                         log_fn(f"{log_prefix} [dim]  └─ [{idx}/{len(candidate_subpages)}] Checking subpage: {sub_path}...[/dim]")
-                    sub_socials, sub_emails, _ = await self.crawl_single_page(
+                    sub_socials, sub_emails, _, sub_content = await self.crawl_single_page(
                         page, sub_url, timeout_ms=min(self.timeout_ms, 10000), log_fn=log_fn, log_prefix=log_prefix
                     )
                     all_socials_dict = SocialExtractor.merge_social_dicts(all_socials_dict, sub_socials)
                     all_emails_set.update(sub_emails)
+                    if sub_content.get("text") or sub_content.get("title"):
+                        pages_content.append(sub_content)
 
             sorted_emails = sorted(list(all_emails_set))
+
+            # Assemble all scraped text across crawled pages
+            website_text = self._combine_pages_text(pages_content)
+            classification_res: ClassificationResult = self.classifier.classify_website_text(
+                website_text=website_text,
+                pages_metadata=pages_content,
+            )
+
+            if log_fn:
+                log_fn(
+                    f"{log_prefix} [dim]🏷 Classification:[/] "
+                    f"[bold magenta]{classification_res.label}[/] "
+                    f"[dim](confidence: {classification_res.confidence:.2f}, {len(website_text)} chars)[/dim]"
+                )
 
             # Flat list of all links
             flat_list = sorted(list({link for links in all_socials_dict.values() for link in links}))
@@ -977,6 +1039,10 @@ class SiteCrawler:
                 "total_socials": len(flat_list),
                 "total_emails": len(sorted_emails),
                 "pages_crawled": crawled_pages,
+                "website_text": website_text,
+                "text_length": len(website_text),
+                "classification": classification_res.label,
+                "classification_details": classification_res.to_dict(),
             }
 
         except Exception as e:
@@ -991,6 +1057,10 @@ class SiteCrawler:
                 "total_socials": 0,
                 "total_emails": 0,
                 "pages_crawled": crawled_pages,
+                "website_text": "",
+                "text_length": 0,
+                "classification": "Unclassified",
+                "classification_details": {},
             }
         finally:
             try:
@@ -1001,6 +1071,27 @@ class SiteCrawler:
                 await context.close()
             except Exception:
                 pass
+
+    @staticmethod
+    def _combine_pages_text(pages_content: List[Dict[str, Any]]) -> str:
+        """Combine extracted text from all crawled pages into a single readable string."""
+        sections: List[str] = []
+        for page_info in pages_content:
+            url = page_info.get("url", "")
+            title = (page_info.get("title") or "").strip()
+            meta_desc = (page_info.get("meta_description") or "").strip()
+            body_text = (page_info.get("text") or "").strip()
+
+            lines: List[str] = [f"--- Page: {url} ---"]
+            if title:
+                lines.append(f"Title: {title}")
+            if meta_desc:
+                lines.append(f"Description: {meta_desc}")
+            if body_text:
+                lines.append(body_text)
+            if len(lines) > 1:
+                sections.append("\n".join(lines))
+        return "\n\n".join(sections)
 
 
 if __name__ == "__main__":

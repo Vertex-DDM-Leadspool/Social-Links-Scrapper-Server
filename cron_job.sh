@@ -76,6 +76,20 @@ echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Executing: $PYTHON_EXEC main.py --li
 
 EXIT_CODE=$?
 
+# 6. Second pass: classify previously scraped companies that still have no
+# Medicare / Medicare Advantage category in the database. Uses a separate
+# checkpoint so the first pass's completed IDs do not skip this work.
+if [ $EXIT_CODE -eq 0 ]; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Executing: $PYTHON_EXEC main.py --missing-classification --limit $BATCH_LIMIT"
+    "$PYTHON_EXEC" main.py \
+        --missing-classification \
+        --limit "$BATCH_LIMIT" \
+        --concurrency "$CONCURRENCY" \
+        --timeout "$TIMEOUT_SECONDS" \
+        --checkpoint-file scraper_classification_checkpoint.json
+    EXIT_CODE=$?
+fi
+
 echo "================================================================================"
 if [ $EXIT_CODE -eq 0 ]; then
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [SUCCESS] Cron job completed successfully."

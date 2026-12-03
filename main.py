@@ -118,6 +118,11 @@ def parse_args() -> argparse.Namespace:
         help="Scrape all companies with a website, including those already enriched.",
     )
     parser.add_argument(
+        "--missing-classification",
+        action="store_true",
+        help="Scrape companies that are missing websiteText or classification (including previously scraped socials).",
+    )
+    parser.add_argument(
         "--company-id",
         type=str,
         default=None,
@@ -172,6 +177,12 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default=None,
         help="Optional path to save an export copy of all scraped results to a JSON file.",
+    )
+    parser.add_argument(
+        "--export-text-dir",
+        type=str,
+        default=None,
+        help="Optional directory to save each company's full scraped website text as a .txt file.",
     )
 
     # Daemon and scheduling
@@ -265,7 +276,7 @@ async def scrape_and_enrich_batch(
             f"[yellow]Engine:[/yellow]          Playwright Stealth Anti-Bot Crawler\n"
             f"[yellow]Database:[/yellow]        {db_type} ({'Dry Run' if config.dry_run else 'Production Write'})\n"
             f"[yellow]Total Companies:[/yellow] {stats['total_companies']} | [green]With Websites:[/green] {stats['with_website']}\n"
-            f"[yellow]Enriched Socials:[/yellow]{stats['scraped_count']} | [blue]With LinkedIn:[/blue] {stats['with_linkedin']} | [blue]With Web Email:[/blue] {stats['with_web_email']}\n"
+            f"[yellow]Enriched Socials:[/yellow]{stats['scraped_count']} | [blue]Classified:[/blue] {stats.get('classified_count', 0)} | [blue]With LinkedIn:[/blue] {stats['with_linkedin']} | [blue]With Web Email:[/blue] {stats['with_web_email']}\n"
             f"[yellow]Concurrency:[/yellow]     {config.concurrency} workers | [yellow]Timeout:[/yellow] {config.timeout_seconds}s | [yellow]Subpages:[/yellow] {config.max_subpages}",
             title="[bold green]Social Scraper Pipeline Initialized[/bold green]",
             border_style="cyan",
@@ -278,6 +289,7 @@ async def scrape_and_enrich_batch(
             limit=config.limit,
             pending_only=config.pending_only,
             company_id=config.company_id,
+            missing_classification=config.missing_classification,
         )
     except Exception as e:
         console.print(f"[bold red]Failed to fetch companies from database:[/bold red] {e}")
@@ -333,6 +345,7 @@ async def scrape_and_enrich_batch(
 
     all_results: Dict[str, Any] = {}
     total_socials_counter: Dict[str, int] = {p: 0 for p in SOCIAL_PLATFORMS}
+    classification_counter: Dict[str, int] = {}
     total_emails_added: int = 0
     successful_updates: int = 0
     completed_count: int = 0
@@ -402,14 +415,21 @@ async def scrape_and_enrich_batch(
                                 "total_socials": 0,
                                 "total_emails": 0,
                                 "pages_crawled": [target_url],
+                                "website_text": "",
+                                "text_length": 0,
+                                "classification": "Unclassified",
+                                "classification_details": {},
                             }
 
                         socials_dict = crawl_res.get("socials_dict", {})
                         emails_list = crawl_res.get("emails", [])
                         crawled_pages = crawl_res.get("pages_crawled", [])
+                        website_text = crawl_res.get("website_text", "")
+                        classification = crawl_res.get("classification", "Unclassified")
+                        classification_details = crawl_res.get("classification_details", {})
 
                         # Save to database (and persist repaired URL / domain if previously malformed)
-                        console.print(f"{prefix} [dim]💾 Saving to PostgreSQL database...[/dim]")
+                        console.print(f"{prefix} [dim]💾 Saving to {db_type} database...[/dim]")
                         db_res = db.update_company_socials(
                             company_id=lead.id,
                             socials_dict=socials_dict,
@@ -417,12 +437,33 @@ async def scrape_and_enrich_batch(
                             pages_crawled_count=len(crawled_pages),
                             repaired_website=target_url if target_url != lead.website else None,
                             repaired_domain=repaired_domain if repaired_domain != lead.normalized_domain else None,
+                            website_text=website_text,
+                            classification=classification,
+                            classification_details=classification_details,
                             dry_run=config.dry_run,
                         )
+
+                        # Optionally save full scraped text to disk
+                        if config.export_text_dir and website_text:
+                            try:
+                                text_dir = Path(config.export_text_dir)
+                                text_dir.mkdir(parents=True, exist_ok=True)
+                                safe_domain = re.sub(r"[^a-zA-Z0-9._-]", "_", repaired_domain or "site")
+                                text_file = text_dir / f"{lead.id}_{safe_domain}.txt"
+                                with open(text_file, "w", encoding="utf-8") as tf:
+                                    tf.write(f"Company: {lead_name}\n")
+                                    tf.write(f"Website: {target_url}\n")
+                                    tf.write(f"Classification: {classification}\n")
+                                    tf.write(f"Confidence: {classification_details.get('confidence', 0.0)}\n")
+                                    tf.write("=" * 60 + "\n\n")
+                                    tf.write(website_text)
+                            except Exception as te:
+                                logger.warning(f"Failed to write text export for {lead.id}: {te}")
 
                         # Record stats
                         successful_updates += 1
                         total_emails_added += db_res.get("emails_added", 0)
+                        classification_counter[classification] = classification_counter.get(classification, 0) + 1
                         for platform, links in socials_dict.items():
                             if platform != "emails" and platform in total_socials_counter:
                                 cnt = 1 if isinstance(links, str) else len(links)
@@ -434,6 +475,10 @@ async def scrape_and_enrich_batch(
                             "website": lead.website,
                             "socials": socials_dict,
                             "emails": emails_list,
+                            "classification": classification,
+                            "classification_details": classification_details,
+                            "text_length": len(website_text),
+                            "website_text": website_text,
                             "db_update": db_res,
                         }
 
@@ -454,7 +499,9 @@ async def scrape_and_enrich_batch(
 
                         console.print(
                             f"{prefix} [bold green]✅ Finished in {elapsed:.1f}s[/] | "
-                            f"Found: [green]{found_cnt} socials ({', '.join(platforms_found) or 'none'})[/], [yellow]{found_emails} emails[/] | "
+                            f"Found: [green]{found_cnt} socials ({', '.join(platforms_found) or 'none'})[/], "
+                            f"[yellow]{found_emails} emails[/], "
+                            f"[magenta]{classification}[/] ({len(website_text)} chars) | "
                             f"[bold white]Progress: {completed_count}/{total_to_process} ({percent}%) — {remaining} remaining[/]"
                         )
                         sys.stdout.flush()
@@ -496,6 +543,7 @@ async def scrape_and_enrich_batch(
         successful_updates=successful_updates,
         total_emails_added=total_emails_added,
         socials_counter=total_socials_counter,
+        classification_counter=classification_counter,
         is_dry_run=config.dry_run,
     )
 
@@ -504,6 +552,7 @@ async def scrape_and_enrich_batch(
         "processed": successful_updates,
         "socials_found": sum(total_socials_counter.values()),
         "emails_added": total_emails_added,
+        "classifications": classification_counter,
     }
 
 
@@ -512,7 +561,8 @@ def display_enrichment_summary(
     successful_updates: int,
     total_emails_added: int,
     socials_counter: Dict[str, int],
-    is_dry_run: bool,
+    classification_counter: Optional[Dict[str, int]] = None,
+    is_dry_run: bool = False,
 ):
     """Render a clean summary table of the completed enrichment run."""
     table = Table(
@@ -544,6 +594,18 @@ def display_enrichment_summary(
 
         console.print(p_table)
 
+    # Website classification breakdown
+    if classification_counter:
+        c_table = Table(title="[bold blue]Website Classifications (Medicare vs Medicare Advantage)[/bold blue]", border_style="blue")
+        c_table.add_column("Classification", style="cyan")
+        c_table.add_column("Websites", style="green")
+
+        for label, count in sorted(classification_counter.items(), key=lambda x: -x[1]):
+            if count > 0:
+                c_table.add_row(label, str(count))
+
+        console.print(c_table)
+
 
 async def main_async():
     """Main CLI entrypoint with support for both single execution and daemon mode."""
@@ -553,6 +615,7 @@ async def main_async():
     config = ScraperConfig(
         database_url=args.db_url,
         pending_only=not args.all,
+        missing_classification=args.missing_classification,
         company_id=args.company_id,
         dry_run=args.dry_run,
         limit=args.limit,
@@ -562,6 +625,7 @@ async def main_async():
         resume=not args.no_resume,
         checkpoint_path=Path(args.checkpoint_file),
         export_json=Path(args.export_json) if args.export_json else None,
+        export_text_dir=Path(args.export_text_dir) if args.export_text_dir else None,
         headless=not args.no_headless,
         daemon=args.daemon,
         interval_hours=args.interval_hours,

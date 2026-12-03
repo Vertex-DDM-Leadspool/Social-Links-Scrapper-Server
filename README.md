@@ -20,7 +20,11 @@ A production-grade web crawler that automatically enriches your **Next.js + Post
    - Smooth lazy-scroll down each page to trigger footers where 90% of business social links reside.
    - Automatic Cloudflare / WAF hydration challenge handling (HTTP 202 wait).
    - Intelligent internal subpage ranking: crawls up to 4 internal pages (`/contact`, `/about`, `/team`, root).
-4. **Flexible Automation & Cron Scheduling**:
+4. **Website Text Classification**:
+   - Collects titles, descriptions, headings, and visible text across crawled pages.
+   - Combines weighted Medicare phrases, TF-IDF similarity, and fuzzy phrase matching to classify Medicare vs. Medicare Advantage.
+   - Saves recognized results to `Company.insuranceCategory` for insurance agencies only; it never overwrites the Medicare-agent `category` field.
+5. **Flexible Automation & Cron Scheduling**:
    - **Linux Crontab Script** (`cron_job.sh`): Features `flock` locking to prevent overlapping runs.
    - **Built-in Daemon Mode**: `python main.py --daemon --interval-hours 6` for zero-config background execution.
 
@@ -69,6 +73,11 @@ python main.py --company-id "cmvdtjxzz0005blptm3dilfd8"
 python main.py --all --limit 100
 ```
 
+### Re-scrape Companies Missing Website Classification
+```bash
+python main.py --missing-classification --limit 100
+```
+
 ### Run as a Continuous Background Daemon (Every 6 Hours)
 ```bash
 python main.py --daemon --interval-hours 6 --limit 50
@@ -110,6 +119,7 @@ Add:
 | `--timeout N` | `20` | Page navigation timeout in seconds |
 | `--max-subpages N` | `4` | Max internal subpages (contact/about/team/root) to crawl per site |
 | `--all` | `False` | Scrape all companies with websites, even if already enriched |
+| `--missing-classification` | `False` | Target companies missing scraped website text or a classification |
 | `--company-id ID` | `None` | Target a single company record by its CUID |
 | `--dry-run` | `False` | Scrape websites but do not write changes to database |
 | `--daemon` | `False` | Run continuously in background, waking up periodically |

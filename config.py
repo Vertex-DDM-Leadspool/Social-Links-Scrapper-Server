@@ -51,12 +51,14 @@ class ScraperConfig:
     # Database settings
     database_url: Optional[str] = None
     pending_only: bool = True               # Only scrape companies missing LinkedIn/email/socials
+    missing_classification: bool = False    # Target companies missing websiteText or classification
     company_id: Optional[str] = None       # Target specific company ID
     dry_run: bool = False                  # Do not write changes to database
 
     # File exports & checkpoints
     checkpoint_path: Path = Path("scraper_checkpoint.json")
     export_json: Optional[Path] = None     # Optional JSON export path
+    export_text_dir: Optional[Path] = None # Optional directory to save scraped website text files
     output_format: str = "dict"            # "dict" or "list"
 
     # Crawler concurrency & timing

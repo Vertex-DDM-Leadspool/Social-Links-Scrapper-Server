@@ -30,8 +30,11 @@ class TestDatabaseLayer(unittest.TestCase):
                 "city" TEXT,
                 "state" TEXT,
                 "website" TEXT,
+                "leadType" TEXT DEFAULT 'INSURANCE_AGENCY',
                 "linkedInUrl" TEXT,
                 "campaign" TEXT,
+                "insuranceCategory" TEXT,
+                "category" TEXT,
                 "admin" TEXT,
                 "dc" TEXT,
                 "companyProfile" TEXT,
@@ -148,17 +151,22 @@ class TestDatabaseLayer(unittest.TestCase):
             socials_dict=socials,
             emails_list=emails,
             pages_crawled_count=3,
+            website_text="Sample Medicare Advantage Part C plan text.",
+            classification="Medicare Advantage",
+            classification_details={"confidence": 0.91},
             dry_run=False,
         )
 
         self.assertTrue(res["updated"])
         self.assertEqual(res["emails_added"], 2)
         self.assertEqual(res["socials_count"], 4)
+        self.assertEqual(res["classification"], "Medicare Advantage")
+        self.assertGreater(res["text_length"], 0)
 
         cur = self.conn.cursor()
 
-        # Check Company record updated
-        cur.execute('SELECT "linkedInUrl", "companyProfile", "webEmail", comments FROM "Company" WHERE id = "comp_1"')
+        # Check Company record updated without overwriting the Medicare-agent category.
+        cur.execute('SELECT "linkedInUrl", "companyProfile", "webEmail", comments, "websiteText", classification, "classificationDetails", "insuranceCategory", category FROM "Company" WHERE id = "comp_1"')
         row = cur.fetchone()
         self.assertEqual(row["linkedInUrl"], "https://linkedin.com/company/alphacorp")
         self.assertEqual(row["companyProfile"], "https://linkedin.com/company/alphacorp")
@@ -166,6 +174,12 @@ class TestDatabaseLayer(unittest.TestCase):
         self.assertIn("[Scraped Socials -", row["comments"])
         self.assertIn("Facebook: https://facebook.com/AlphaCorpOfficial", row["comments"])
         self.assertIn("Discovered Emails: contact@alphacorp.example.com", row["comments"])
+        self.assertIn("Classification: Medicare Advantage (confidence: 0.91)", row["comments"])
+        self.assertEqual(row["websiteText"], "Sample Medicare Advantage Part C plan text.")
+        self.assertEqual(row["classification"], "Medicare Advantage")
+        self.assertIn("0.91", row["classificationDetails"])
+        self.assertEqual(row["insuranceCategory"], "Medicare Advantage")
+        self.assertIsNone(row["category"])
 
         # Check Email table received both addresses
         cur.execute('SELECT address, "isRoleBased" FROM "Email" WHERE "companyId" = "comp_1"')
@@ -180,6 +194,108 @@ class TestDatabaseLayer(unittest.TestCase):
         self.assertEqual(len(activity_rows), 1)
         self.assertEqual(activity_rows[0]["type"], "SOCIALS_SCRAPED")
         self.assertIn("4 platform profiles found", activity_rows[0]["body"])
+        self.assertIn("Classification: Medicare Advantage", activity_rows[0]["body"])
+
+    def test_insurance_category_from_text_classification(self):
+        """Store agency classification separately from the Medicare-agent category."""
+        res = self.db.update_company_socials(
+            company_id="comp_1",
+            socials_dict={},
+            emails_list=[],
+            website_text="Original Medicare plus a Medigap Plan G supplement.",
+            classification="Medicare",
+            classification_details={"confidence": 0.88},
+        )
+        self.assertEqual(res["insuranceCategory"], "Medicare")
+
+        cur = self.conn.cursor()
+        cur.execute('SELECT "insuranceCategory", category, classification FROM "Company" WHERE id = "comp_1"')
+        row = cur.fetchone()
+        self.assertEqual(row["insuranceCategory"], "Medicare")
+        self.assertIsNone(row["category"])
+        self.assertEqual(row["classification"], "Medicare")
+
+        # Non-Medicare sites must not overwrite an existing category value
+        res2 = self.db.update_company_socials(
+            company_id="comp_1",
+            socials_dict={},
+            emails_list=[],
+            website_text="We sell auto and home insurance.",
+            classification="Non-Medicare",
+            classification_details={"confidence": 1.0},
+        )
+        self.assertIsNone(res2["insuranceCategory"])
+        cur.execute('SELECT "insuranceCategory" FROM "Company" WHERE id = "comp_1"')
+        self.assertEqual(cur.fetchone()["insuranceCategory"], "Medicare")
+
+    def test_agent_classification_does_not_overwrite_agent_category(self):
+        """Website classification must not replace the Medicare-agent category."""
+        cur = self.conn.cursor()
+        cur.execute(
+            'UPDATE "Company" SET "leadType" = ?, category = ? WHERE id = ?',
+            ("MEDICARE_AGENT", "Agent category", "comp_1"),
+        )
+        self.conn.commit()
+
+        result = self.db.update_company_socials(
+            company_id="comp_1",
+            socials_dict={},
+            emails_list=[],
+            classification="Medicare Advantage",
+            classification_details={"confidence": 0.9},
+        )
+
+        self.assertIsNone(result["insuranceCategory"])
+        cur.execute(
+            'SELECT "insuranceCategory", category FROM "Company" WHERE id = "comp_1"'
+        )
+        row = cur.fetchone()
+        self.assertIsNone(row["insuranceCategory"])
+        self.assertEqual(row["category"], "Agent category")
+
+    def test_update_company_with_optional_text_and_classification_columns(self):
+        """Test persisting websiteText and classification when optional DB columns exist."""
+        cur = self.conn.cursor()
+        cur.execute('ALTER TABLE "Company" ADD COLUMN "websiteText" TEXT')
+        cur.execute('ALTER TABLE "Company" ADD COLUMN "classification" TEXT')
+        self.conn.commit()
+
+        self.db.update_company_socials(
+            company_id="comp_1",
+            socials_dict={},
+            emails_list=[],
+            pages_crawled_count=1,
+            website_text="Original Medicare Part A and Part B with Medigap Plan G.",
+            classification="Medicare",
+            classification_details={"confidence": 0.88},
+            dry_run=False,
+        )
+
+        cur.execute('SELECT "websiteText", classification, "classificationDetails" FROM "Company" WHERE id = "comp_1"')
+        row = cur.fetchone()
+        self.assertEqual(row["websiteText"], "Original Medicare Part A and Part B with Medigap Plan G.")
+        self.assertEqual(row["classification"], "Medicare")
+        self.assertIn("0.88", row["classificationDetails"])
+
+    def test_fetch_companies_missing_classification(self):
+        """Test fetching companies missing classification even if socials were previously scraped."""
+        # Initially neither comp_1 nor comp_2 has classification
+        leads = self.db.fetch_companies_to_scrape(missing_classification=True)
+        self.assertEqual({l.id for l in leads}, {"comp_1", "comp_2"})
+
+        # Enrich comp_1 with text & classification
+        self.db.update_company_socials(
+            company_id="comp_1",
+            socials_dict={},
+            emails_list=[],
+            website_text="Medicare Advantage plans",
+            classification="Medicare Advantage",
+            classification_details={"confidence": 0.9},
+        )
+
+        # Now only comp_2 is missing classification
+        remaining = self.db.fetch_companies_to_scrape(missing_classification=True)
+        self.assertEqual([l.id for l in remaining], ["comp_2"])
 
     def test_dry_run_does_not_modify_db(self):
         """Test that dry_run flag leaves database completely untouched."""

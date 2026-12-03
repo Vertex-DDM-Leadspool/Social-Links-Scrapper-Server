@@ -24,6 +24,20 @@ ROLE_EMAIL_PREFIXES = {
     "billing", "service", "inquiries", "general", "marketing", "team"
 }
 
+# Maps text-classifier labels to the CRM "insuranceCategory" column values.
+# Non-Medicare and Unclassified results leave any existing agency category untouched.
+CLASSIFICATION_INSURANCE_CATEGORY_MAP = {
+    "medicare": "Medicare",
+    "medicare advantage": "Medicare Advantage",
+}
+
+
+def classification_to_insurance_category(classification: Optional[str]) -> Optional[str]:
+    """Map a website classification label to its insuranceCategory value."""
+    if not classification:
+        return None
+    return CLASSIFICATION_INSURANCE_CATEGORY_MAP.get(str(classification).strip().lower())
+
 
 def generate_cuid() -> str:
     """Generate a clean CUID-compatible unique identifier for Prisma models."""
@@ -45,6 +59,8 @@ class CompanyLead:
     web_email: Optional[str]
     comments: Optional[str]
     status: Optional[str] = "NEW"
+    website_text: Optional[str] = None
+    classification: Optional[str] = None
 
 
 def parse_env_file(filepath: Path) -> Dict[str, str]:
@@ -164,8 +180,7 @@ class DatabaseClient:
             or self.raw_url.endswith(".db")
         )
         self.conn = None
-        self._has_socials_col: Optional[bool] = None
-        self._has_facebook_col: Optional[bool] = None
+        self._column_cache: Dict[str, bool] = {}
 
     def connect(self):
         """Establish connection to PostgreSQL or SQLite."""
@@ -246,73 +261,102 @@ class DatabaseClient:
                 self.conn.commit()
             self.close()
 
-    def check_has_socials_column(self) -> bool:
-        """Check if 'socials' column exists on the Company table."""
-        if self._has_socials_col is not None:
-            return self._has_socials_col
+    def check_has_column(self, column_name: str) -> bool:
+        """Check whether a column exists on the Company table."""
+        if column_name in self._column_cache:
+            return self._column_cache[column_name]
 
         self.connect()
         cur = self.conn.cursor()
+        exists = False
         try:
             if self.is_sqlite:
                 cur.execute('PRAGMA table_info("Company")')
-                cols = [row["name"] if hasattr(row, "__getitem__") and not isinstance(row, tuple) else row[1] for row in cur.fetchall()]
-                self._has_socials_col = "socials" in cols
+                cols = [
+                    row["name"] if hasattr(row, "__getitem__") and not isinstance(row, tuple) else row[1]
+                    for row in cur.fetchall()
+                ]
+                exists = column_name in cols
             else:
-                cur.execute("""
-                    SELECT column_name 
-                    FROM information_schema.columns 
-                    WHERE LOWER(table_name) = 'company' AND LOWER(column_name) = 'socials'
-                """)
-                self._has_socials_col = cur.fetchone() is not None
+                cur.execute(
+                    """
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE LOWER(table_name) = 'company' AND LOWER(column_name) = LOWER(%s)
+                    """,
+                    [column_name],
+                )
+                exists = cur.fetchone() is not None
         except Exception as e:
-            logger.debug(f"Could not check for 'socials' column: {e}")
-            self._has_socials_col = False
+            logger.debug(f"Could not check for '{column_name}' column: {e}")
+            exists = False
         finally:
             cur.close()
 
-        return self._has_socials_col
+        self._column_cache[column_name] = exists
+        return exists
+
+    def check_has_socials_column(self) -> bool:
+        """Check if 'socials' column exists on the Company table."""
+        return self.check_has_column("socials")
 
     def check_has_facebook_column(self) -> bool:
         """Check if 'facebookUrl' column exists on the Company table."""
-        if self._has_facebook_col is not None:
-            return self._has_facebook_col
+        return self.check_has_column("facebookUrl")
 
+    def check_has_category_column(self) -> bool:
+        """Check if 'category' column exists on the Company table."""
+        return self.check_has_column("category")
+
+    def ensure_text_classification_columns(self) -> Dict[str, bool]:
+        """Ensure website text, classification metadata, and insuranceCategory columns exist on Company."""
+        target_columns = [
+            ("websiteText", "TEXT"),
+            ("classification", "TEXT"),
+            ("classificationDetails", "TEXT"),
+            ("insuranceCategory", "TEXT"),
+        ]
+        results: Dict[str, bool] = {}
         self.connect()
-        cur = self.conn.cursor()
-        try:
-            if self.is_sqlite:
-                cur.execute('PRAGMA table_info("Company")')
-                cols = [row["name"] if hasattr(row, "__getitem__") and not isinstance(row, tuple) else row[1] for row in cur.fetchall()]
-                self._has_facebook_col = "facebookUrl" in cols
-            else:
-                cur.execute("""
-                    SELECT column_name 
-                    FROM information_schema.columns 
-                    WHERE LOWER(table_name) = 'company' AND LOWER(column_name) = 'facebookurl'
-                """)
-                self._has_facebook_col = cur.fetchone() is not None
-        except Exception as e:
-            logger.debug(f"Could not check for 'facebookUrl' column: {e}")
-            self._has_facebook_col = False
-        finally:
-            cur.close()
 
-        return self._has_facebook_col
+        for col_name, col_type in target_columns:
+            if self.check_has_column(col_name):
+                results[col_name] = True
+                continue
+
+            cur = self.conn.cursor()
+            try:
+                if self.is_sqlite:
+                    cur.execute(f'ALTER TABLE "Company" ADD COLUMN "{col_name}" {col_type}')
+                else:
+                    cur.execute(f'ALTER TABLE "Company" ADD COLUMN IF NOT EXISTS "{col_name}" {col_type}')
+                self.conn.commit()
+                self._column_cache[col_name] = True
+                results[col_name] = True
+                logger.info(f'Added "{col_name}" column to "Company" table.')
+            except Exception as e:
+                self.conn.rollback()
+                logger.warning(f'Could not add "{col_name}" column to "Company" table: {e}')
+                results[col_name] = self.check_has_column(col_name)
+            finally:
+                cur.close()
+
+        return results
 
     def fetch_companies_to_scrape(
         self,
         limit: Optional[int] = None,
         pending_only: bool = True,
         company_id: Optional[str] = None,
+        missing_classification: bool = False,
     ) -> List[CompanyLead]:
         """Fetch companies that have valid websites from the Company table.
         
         Args:
             limit: Maximum rows to return.
-            pending_only: If True, only returns rows missing LinkedIn or webEmail,
-                          or lacking scraped social comments.
+            pending_only: If True, only returns rows lacking scraped social comments.
             company_id: Specific Company ID to target.
+            missing_classification: If True, includes companies missing classification or websiteText.
         """
         self.connect()
         cur = self.conn.cursor()
@@ -326,10 +370,17 @@ class DatabaseClient:
         params: List[Any] = []
 
         ph = '?' if self.is_sqlite else '%s'
+        has_classification_col = self.check_has_column("classification")
+        has_website_text_col = self.check_has_column("websiteText")
 
         if company_id:
             conditions.append(f'id = {ph}')
             params.append(company_id)
+        elif missing_classification:
+            if has_classification_col and has_website_text_col:
+                conditions.append('(classification IS NULL OR TRIM(classification) = \'\' OR "websiteText" IS NULL)')
+            elif has_classification_col:
+                conditions.append('(classification IS NULL OR TRIM(classification) = \'\')')
         elif pending_only:
             # Pending criteria: not yet scraped by crawler (marked in comments)
             conditions.append(f'(comments IS NULL OR comments NOT LIKE {ph})')
@@ -340,9 +391,11 @@ class DatabaseClient:
 
         has_fb = self.check_has_facebook_column()
         fb_col_sql = '"facebookUrl"' if has_fb else 'NULL as "facebookUrl"'
+        text_col_sql = '"websiteText"' if has_website_text_col else 'NULL as "websiteText"'
+        class_col_sql = 'classification' if has_classification_col else 'NULL as classification'
 
         query = f"""
-            SELECT id, name, website, "normalizedDomain", "linkedInUrl", {fb_col_sql}, "companyProfile", "webEmail", comments, status
+            SELECT id, name, website, "normalizedDomain", "linkedInUrl", {fb_col_sql}, "companyProfile", "webEmail", comments, status, {text_col_sql}, {class_col_sql}
             FROM "Company"
             WHERE {where_clause}
             ORDER BY "createdAt" ASC
@@ -357,7 +410,8 @@ class DatabaseClient:
             rows = cur.fetchall()
             results = []
             for r in rows:
-                get_val = lambda key: r[key] if hasattr(r, "__getitem__") and key in r else (r.get(key) if hasattr(r, "get") else None)
+                row_keys = r.keys() if hasattr(r, "keys") else ()
+                get_val = lambda key: r[key] if key in row_keys else (r.get(key) if hasattr(r, "get") else None)
                 results.append(
                     CompanyLead(
                         id=get_val("id"),
@@ -370,6 +424,8 @@ class DatabaseClient:
                         web_email=get_val("webEmail"),
                         comments=get_val("comments"),
                         status=get_val("status"),
+                        website_text=get_val("websiteText"),
+                        classification=get_val("classification"),
                     )
                 )
             return results
@@ -384,12 +440,16 @@ class DatabaseClient:
         pages_crawled_count: int = 1,
         repaired_website: Optional[str] = None,
         repaired_domain: Optional[str] = None,
+        website_text: Optional[str] = None,
+        classification: Optional[str] = None,
+        classification_details: Optional[Dict[str, Any]] = None,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
-        """Update Company, Email, and Activity tables with scraped socials.
+        """Update Company, Email, and Activity tables with scraped socials, text, and classification.
         
         Returns a dictionary summarizing changes made.
         """
+        text_length = len(website_text) if website_text else 0
         if dry_run:
             return {
                 "company_id": company_id,
@@ -397,13 +457,22 @@ class DatabaseClient:
                 "emails_added": len(emails_list),
                 "socials_count": len([k for k in socials_dict if k != "emails"]),
                 "repaired_website": repaired_website,
+                "classification": classification,
+                "text_length": text_length,
                 "dry_run": True,
             }
 
         self.connect()
+        col_status = self.ensure_text_classification_columns()
         cur = self.conn.cursor()
         has_socials_col = self.check_has_socials_column()
         has_fb_col = self.check_has_facebook_column()
+        has_website_text_col = col_status.get("websiteText", False)
+        has_classification_col = col_status.get("classification", False)
+        has_classification_details_col = col_status.get("classificationDetails", False)
+        has_insurance_category_col = col_status.get("insuranceCategory", False)
+        has_lead_type_col = self.check_has_column("leadType")
+        insurance_category_value = classification_to_insurance_category(classification)
 
         # Extract LinkedIn URL if discovered
         found_linkedin = None
@@ -439,22 +508,34 @@ class DatabaseClient:
                 summary_lines.append(f"- {p.capitalize()}: {link_str}")
             if emails_list:
                 summary_lines.append(f"- Discovered Emails: {', '.join(emails_list)}")
+        if classification:
+            conf = (classification_details or {}).get("confidence")
+            conf_str = f" (confidence: {conf:.2f})" if isinstance(conf, (int, float)) else ""
+            summary_lines.append(f"- Classification: {classification}{conf_str}")
+        if text_length > 0:
+            summary_lines.append(f"- Scraped Text Length: {text_length} chars")
         new_comment_block = "\n".join(summary_lines)
 
         try:
             # 1. Fetch current record comments and fields
             ph = "?" if self.is_sqlite else "%s"
-            fetch_cols = '"linkedInUrl", "companyProfile", "facebookUrl", "webEmail", comments' if has_fb_col else '"linkedInUrl", "companyProfile", "webEmail", comments'
+            fetch_cols = ['"linkedInUrl"', '"companyProfile"', '"webEmail"', "comments"]
+            if has_fb_col:
+                fetch_cols.insert(2, '"facebookUrl"')
+            if has_lead_type_col:
+                fetch_cols.append('"leadType"')
             cur.execute(
-                f'SELECT {fetch_cols} FROM "Company" WHERE id = {ph}',
+                f'SELECT {", ".join(fetch_cols)} FROM "Company" WHERE id = {ph}',
                 [company_id],
             )
             curr = cur.fetchone()
+            curr_keys = curr.keys() if curr and hasattr(curr, "keys") else ()
             curr_linkedin = curr["linkedInUrl"] if curr else None
             curr_profile = curr["companyProfile"] if curr else None
-            curr_facebook = curr["facebookUrl"] if curr and has_fb_col and "facebookUrl" in curr else None
+            curr_facebook = curr["facebookUrl"] if curr and has_fb_col and "facebookUrl" in curr_keys else None
             curr_email = curr["webEmail"] if curr else None
             curr_comments = curr["comments"] if curr else None
+            curr_lead_type = curr["leadType"] if curr and has_lead_type_col else None
 
             # Merge comments
             if curr_comments:
@@ -495,6 +576,26 @@ class DatabaseClient:
                 socials_json = json.dumps(social_platforms_found)
                 update_fields.append(f'socials = {ph}')
                 update_params.append(socials_json)
+
+            if has_website_text_col and website_text is not None:
+                update_fields.append(f'"websiteText" = {ph}')
+                update_params.append(website_text)
+
+            if has_classification_col and classification is not None:
+                update_fields.append(f'classification = {ph}')
+                update_params.append(classification)
+
+            if has_classification_details_col and classification_details is not None:
+                update_fields.append(f'"classificationDetails" = {ph}')
+                update_params.append(json.dumps(classification_details, ensure_ascii=False))
+
+            if (
+                has_insurance_category_col
+                and curr_lead_type == "INSURANCE_AGENCY"
+                and insurance_category_value
+            ):
+                update_fields.append(f'"insuranceCategory" = {ph}')
+                update_params.append(insurance_category_value)
 
             if repaired_website:
                 update_fields.append(f'website = {ph}')
@@ -539,10 +640,12 @@ class DatabaseClient:
             # 4. Insert audit Activity entry
             activity_id = generate_cuid()
             socials_count = len(social_platforms_found)
+            classification_note = f" Classification: {classification}." if classification else ""
             activity_body = (
                 f"Automated crawler enriched company socials: {socials_count} platform profiles found "
                 f"({', '.join(social_platforms_found.keys()) or 'none'}), "
-                f"{len(emails_list)} emails discovered across {pages_crawled_count} pages."
+                f"{len(emails_list)} emails discovered across {pages_crawled_count} pages"
+                f" ({text_length} chars text).{classification_note}"
             )
 
             cur.execute(
@@ -563,6 +666,13 @@ class DatabaseClient:
                 "web_email": final_email,
                 "emails_added": emails_added_count,
                 "socials_count": socials_count,
+                "classification": classification,
+                "insuranceCategory": (
+                    insurance_category_value
+                    if curr_lead_type == "INSURANCE_AGENCY"
+                    else None
+                ),
+                "text_length": text_length,
             }
 
         except Exception as e:
@@ -595,12 +705,20 @@ class DatabaseClient:
             cur.execute('SELECT COUNT(*) as cnt FROM "Email" WHERE archived = false')
             total_emails = cur.fetchone()[0 if self.is_sqlite else "cnt"]
 
+            classified_count = 0
+            if self.check_has_column("classification"):
+                cur.execute(
+                    'SELECT COUNT(*) as cnt FROM "Company" WHERE classification IS NOT NULL AND TRIM(classification) != \'\' AND archived = false'
+                )
+                classified_count = cur.fetchone()[0 if self.is_sqlite else "cnt"]
+
             return {
                 "total_companies": total,
                 "with_website": with_website,
                 "with_linkedin": with_linkedin,
                 "with_web_email": with_email,
                 "scraped_count": scraped,
+                "classified_count": classified_count,
                 "total_emails_in_db": total_emails,
             }
         finally:
