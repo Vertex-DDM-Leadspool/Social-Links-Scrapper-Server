@@ -1,11 +1,3 @@
-"""Website Text Classifier for Medicare vs Medicare Advantage.
-
-Combines weighted domain n-gram/phrase scoring (with section weighting,
-sublinear term-frequency saturation, boilerplate masking, and contrast/negation
-handling, and fuzzy phrase matching) with TF-IDF cosine similarity against
-curated reference prototypes.
-"""
-
 from collections import Counter
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
