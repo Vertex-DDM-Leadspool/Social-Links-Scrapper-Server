@@ -690,8 +690,9 @@ class DatabaseClient:
             cur.execute('SELECT COUNT(*) as cnt FROM "Company" WHERE archived = false')
             total = cur.fetchone()[0 if self.is_sqlite else "cnt"]
 
-            cur.execute('SELECT COUNT(*) as cnt FROM "Company" WHERE website IS NOT NULL AND TRIM(website) != \'\' AND archived = false')
+            cur.execute('SELECT COUNT(*) as cnt FROM "Company" WHERE website IS NOT NULL AND TRIM(website) != \'\' AND LOWER(TRIM(website)) NOT IN (\'n/a\', \'na\', \'none\', \'null\', \'-\', \'--\', \'no website\', \'unknown\', \'not available\', \'nil\') AND archived = false')
             with_website = cur.fetchone()[0 if self.is_sqlite else "cnt"]
+            without_website = max(0, total - with_website)
 
             cur.execute('SELECT COUNT(*) as cnt FROM "Company" WHERE "linkedInUrl" IS NOT NULL AND archived = false')
             with_linkedin = cur.fetchone()[0 if self.is_sqlite else "cnt"]
@@ -702,23 +703,48 @@ class DatabaseClient:
             cur.execute('SELECT COUNT(*) as cnt FROM "Company" WHERE comments LIKE \'%Scraped Socials%\' AND archived = false')
             scraped = cur.fetchone()[0 if self.is_sqlite else "cnt"]
 
+            cur.execute(
+                'SELECT COUNT(*) as cnt FROM "Company" '
+                'WHERE website IS NOT NULL AND TRIM(website) != \'\' '
+                'AND LOWER(TRIM(website)) NOT IN (\'n/a\', \'na\', \'none\', \'null\', \'-\', \'--\', \'no website\', \'unknown\', \'not available\', \'nil\') '
+                'AND (comments IS NULL OR comments NOT LIKE \'%Scraped Socials%\') '
+                'AND archived = false'
+            )
+            pending_websites = cur.fetchone()[0 if self.is_sqlite else "cnt"]
+
             cur.execute('SELECT COUNT(*) as cnt FROM "Email" WHERE archived = false')
             total_emails = cur.fetchone()[0 if self.is_sqlite else "cnt"]
 
             classified_count = 0
+            unclassified_count = 0
+            with_website_text = 0
             if self.check_has_column("classification"):
                 cur.execute(
-                    'SELECT COUNT(*) as cnt FROM "Company" WHERE classification IS NOT NULL AND TRIM(classification) != \'\' AND archived = false'
+                    'SELECT COUNT(*) as cnt FROM "Company" WHERE classification IS NOT NULL AND TRIM(classification) != \'\' AND LOWER(TRIM(classification)) != \'unclassified\' AND archived = false'
                 )
                 classified_count = cur.fetchone()[0 if self.is_sqlite else "cnt"]
+                cur.execute(
+                    'SELECT COUNT(*) as cnt FROM "Company" WHERE LOWER(TRIM(classification)) = \'unclassified\' AND archived = false'
+                )
+                unclassified_count = cur.fetchone()[0 if self.is_sqlite else "cnt"]
+
+            if self.check_has_column("websiteText"):
+                cur.execute(
+                    'SELECT COUNT(*) as cnt FROM "Company" WHERE "websiteText" IS NOT NULL AND TRIM("websiteText") != \'\' AND archived = false'
+                )
+                with_website_text = cur.fetchone()[0 if self.is_sqlite else "cnt"]
 
             return {
                 "total_companies": total,
                 "with_website": with_website,
+                "without_website": without_website,
+                "pending_websites": pending_websites,
                 "with_linkedin": with_linkedin,
                 "with_web_email": with_email,
                 "scraped_count": scraped,
                 "classified_count": classified_count,
+                "unclassified_count": unclassified_count,
+                "with_website_text": with_website_text,
                 "total_emails_in_db": total_emails,
             }
         finally:

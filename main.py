@@ -211,8 +211,6 @@ def parse_args() -> argparse.Namespace:
     )
 
     return parser.parse_args()
-
-
 class CheckpointManager:
     """Manages saving and loading completed company IDs to allow auto-resuming."""
 
@@ -275,8 +273,9 @@ async def scrape_and_enrich_batch(
             f"[bold cyan]LeadsPool CRM Social Enricher[/bold cyan]\n"
             f"[yellow]Engine:[/yellow]          Playwright Stealth Anti-Bot Crawler\n"
             f"[yellow]Database:[/yellow]        {db_type} ({'Dry Run' if config.dry_run else 'Production Write'})\n"
-            f"[yellow]Total Companies:[/yellow] {stats['total_companies']} | [green]With Websites:[/green] {stats['with_website']}\n"
-            f"[yellow]Enriched Socials:[/yellow]{stats['scraped_count']} | [blue]Classified:[/blue] {stats.get('classified_count', 0)} | [blue]With LinkedIn:[/blue] {stats['with_linkedin']} | [blue]With Web Email:[/blue] {stats['with_web_email']}\n"
+            f"[yellow]Total Companies:[/yellow] {stats['total_companies']} | [green]With Websites:[/green] {stats['with_website']} | [red]Without Websites:[/red] {stats.get('without_website', stats['total_companies'] - stats['with_website'])}\n"
+            f"[yellow]Enriched Socials:[/yellow]{stats['scraped_count']} | [magenta]Pending Websites:[/magenta] {stats.get('pending_websites', 0)} | [cyan]With Text:[/cyan] {stats.get('with_website_text', 0)}\n"
+            f"[yellow]Classified:[/yellow]      {stats.get('classified_count', 0)} ([dim]Unclassified: {stats.get('unclassified_count', 0)}[/dim]) | [blue]With LinkedIn:[/blue] {stats['with_linkedin']} | [blue]With Web Email:[/blue] {stats['with_web_email']}\n"
             f"[yellow]Concurrency:[/yellow]     {config.concurrency} workers | [yellow]Timeout:[/yellow] {config.timeout_seconds}s | [yellow]Subpages:[/yellow] {config.max_subpages}",
             title="[bold green]Social Scraper Pipeline Initialized[/bold green]",
             border_style="cyan",
